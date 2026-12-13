@@ -27,6 +27,10 @@ DEFAULT_ADMIN_BASE_PHONES = (
     "5584920012483",  # Bot Fala, Caixa!
 )
 
+# Instrumentação de COGS (G2) e Fair Use
+FAIR_USE_MONTHLY_QUERY_LIMIT = 300  # consultas de chat por loja/mês
+COGS_CEILING_BRL_PER_STORE = Decimal("26.00")  # teto de custo variável por loja/mês
+
 
 def phone_variants(phone: str) -> set[str]:
     """Gera variantes com e sem o 9º dígito brasileiro para comparação e allowlist.
@@ -157,6 +161,17 @@ class StoreRepository:
                     dispatched_at TEXT NOT NULL,
                     status TEXT NOT NULL,
                     summary TEXT NOT NULL DEFAULT ''
+                );
+
+                CREATE TABLE IF NOT EXISTS usage_logs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    store_id INTEGER NOT NULL REFERENCES stores(id) ON DELETE CASCADE,
+                    logged_at TEXT NOT NULL,
+                    category TEXT NOT NULL,
+                    units TEXT NOT NULL DEFAULT '1',
+                    unit_cost_brl TEXT NOT NULL DEFAULT '0.00',
+                    total_cost_brl TEXT NOT NULL DEFAULT '0.00',
+                    detail TEXT NOT NULL DEFAULT ''
                 );
                 """
             )
@@ -377,6 +392,124 @@ class StoreRepository:
             ).fetchall()
             return [dict(r) for r in rows]
 
+    # ------------------------------------------------------------------
+    # Instrumentação de COGS por loja (G2) e Fair Use
+    # ------------------------------------------------------------------
+
+    def add_usage_log(
+        self,
+        store_id: int,
+        category: str,
+        units: Decimal | int | float | str = 1,
+        unit_cost_brl: Decimal | int | float | str = Decimal("0.00"),
+        detail: str = "",
+        logged_at: datetime | None = None,
+    ) -> None:
+        """Registra consumo variável da loja (chat_query, llm_tokens, whatsapp_message, meta_template)."""
+        units_dec = Decimal(str(units))
+        unit_cost_dec = Decimal(str(unit_cost_brl)).quantize(Decimal("0.000001"))
+        total_dec = (units_dec * unit_cost_dec).quantize(Decimal("0.000001"))
+        now_iso = (logged_at or datetime.now()).isoformat(timespec="seconds")
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO usage_logs (store_id, logged_at, category, units, unit_cost_brl, total_cost_brl, detail)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    store_id,
+                    now_iso,
+                    category.strip(),
+                    str(units_dec),
+                    str(unit_cost_dec),
+                    str(total_dec),
+                    detail[:1000],
+                ),
+            )
+
+    @staticmethod
+    def _month_bounds(reference_date: date | None = None) -> tuple[str, str]:
+        today = reference_date or date.today()
+        month_start = today.replace(day=1)
+        if month_start.month == 12:
+            next_month = month_start.replace(year=month_start.year + 1, month=1)
+        else:
+            next_month = month_start.replace(month=month_start.month + 1)
+        return month_start.isoformat(), next_month.isoformat()
+
+    def monthly_usage_summary(
+        self, store_id: int, reference_date: date | None = None
+    ) -> dict[str, object]:
+        """Consolida unidades e custo (R$) por categoria no mês corrente da loja."""
+        start, end = self._month_bounds(reference_date)
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT category, units, total_cost_brl FROM usage_logs
+                WHERE store_id = ? AND logged_at >= ? AND logged_at < ?
+                """,
+                (store_id, start, end),
+            ).fetchall()
+
+        by_category: dict[str, dict[str, Decimal]] = {}
+        total_cost = Decimal("0")
+        for row in rows:
+            cat = row["category"]
+            bucket = by_category.setdefault(
+                cat, {"units": Decimal("0"), "cost_brl": Decimal("0")}
+            )
+            bucket["units"] += Decimal(row["units"])
+            cost = Decimal(row["total_cost_brl"])
+            bucket["cost_brl"] += cost
+            total_cost += cost
+
+        return {
+            "store_id": store_id,
+            "month": start[:7],
+            "by_category": by_category,
+            "total_cost_brl": total_cost,
+        }
+
+    def count_chat_queries_this_month(
+        self, store_id: int, reference_date: date | None = None
+    ) -> int:
+        """Conta consultas de chat da loja no mês (base da trava de Fair Use de 300/mês)."""
+        start, end = self._month_bounds(reference_date)
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT COUNT(*) AS n FROM usage_logs
+                WHERE store_id = ? AND category = 'chat_query'
+                  AND logged_at >= ? AND logged_at < ?
+                """,
+                (store_id, start, end),
+            ).fetchone()
+        return int(row["n"])
+
+    def monthly_cogs_report(
+        self, reference_date: date | None = None
+    ) -> list[dict[str, object]]:
+        """Painel G2: custo variável e Fair Use por loja no mês, comparado ao teto de R$ 26."""
+        report: list[dict[str, object]] = []
+        for store in self.list_stores():
+            summary = self.monthly_usage_summary(store.id, reference_date)
+            queries = self.count_chat_queries_this_month(store.id, reference_date)
+            total_cost = summary["total_cost_brl"]
+            assert isinstance(total_cost, Decimal)
+            report.append(
+                {
+                    "store_id": store.id,
+                    "store_name": store.store_name,
+                    "month": summary["month"],
+                    "total_cost_brl": total_cost,
+                    "chat_queries": queries,
+                    "by_category": summary["by_category"],
+                    "within_cogs_ceiling": total_cost <= COGS_CEILING_BRL_PER_STORE,
+                    "within_fair_use": queries <= FAIR_USE_MONTHLY_QUERY_LIMIT,
+                }
+            )
+        return report
+
     def resolve_store_for_phone(
         self,
         caller_candidates: set[str],
@@ -459,6 +592,8 @@ class StoreRepository:
             callmebot_api_key=base.callmebot_api_key,
             webhook_url=base.webhook_url,
             webhook_timeout_seconds=base.webhook_timeout_seconds,
+            digest_top_n=base.digest_top_n,
+            whatsapp_message_cost_brl=base.whatsapp_message_cost_brl,
         )
 
     def bootstrap_from_env_if_empty(self, env_path: Path) -> StoreRecord | None:

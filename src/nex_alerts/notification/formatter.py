@@ -117,8 +117,28 @@ def format_individual_fiado_message(
     )
 
 
-def format_daily_digest(report: DailyDigestReport) -> str:
-    """Gera o texto único consolidado pronto para disparo no WhatsApp (lista completa)."""
+def _margin_impact_brl(item: MarginAlertItem) -> Decimal:
+    """Impacto em R$/un que a loja deixa na mesa por não reajustar o preço."""
+    return item.suggested_sale_price - item.current_sale_price
+
+
+def _append_trim_note(
+    lines: list[str], remaining: int, total_label: str | None = None
+) -> None:
+    """Adiciona a linha de corte anti-Alarm-Fatigue quando há itens ocultos."""
+    if remaining <= 0:
+        return
+    suffix = f" ({total_label})" if total_label else ""
+    lines.append(f"➕ ...e mais {remaining} {'item' if remaining == 1 else 'itens'}{suffix}.")
+
+
+def format_daily_digest(report: DailyDigestReport, top_n: int | None = None) -> str:
+    """Gera o texto consolidado pronto para disparo no WhatsApp.
+
+    Com `top_n` definido, cada bloco exibe apenas os N itens de maior impacto
+    financeiro (Anti-Alarm-Fatigue); o detalhe completo segue disponível sob
+    demanda nas consultas do chat (100% determinístico, sem LLM).
+    """
     lines: list[str] = ["📦 RESUMO INTELIGENTE DO CAIXA"]
 
     if not report.has_alerts:
@@ -126,26 +146,88 @@ def format_daily_digest(report: DailyDigestReport) -> str:
         lines.append("✅ Nenhum alerta crítico de margem, estoque ou fiado identificado hoje.")
         return "\n".join(lines)
 
+    trimmed = False
+
     if report.margin_alerts:
+        ordered = sorted(
+            report.margin_alerts,
+            key=lambda i: (_margin_impact_brl(i), i.product_name),
+            reverse=True,
+        )
+        shown = ordered if top_n is None else ordered[: max(top_n, 0)]
+        hidden = ordered[len(shown):]
+        header = "🚨 Reajuste de Margem Necessário (Entradas Recentes):"
+        if top_n is not None and hidden:
+            header = f"🚨 Margem — Top {len(shown)} maior impacto em R$:"
+            trimmed = True
         lines.append("")
-        lines.append("🚨 Reajuste de Margem Necessário (Entradas Recentes):")
-        for item in report.margin_alerts:
+        lines.append(header)
+        for item in shown:
             lines.append(format_margin_item(item))
+        hidden_impact = sum((_margin_impact_brl(i) for i in hidden), Decimal("0"))
+        _append_trim_note(
+            lines,
+            len(hidden),
+            total_label=(
+                f"{format_brl(hidden_impact)}/un de margem a recuperar"
+                if hidden_impact > 0
+                else None
+            ),
+        )
 
     if report.low_stock_alerts:
+        ordered = sorted(
+            report.low_stock_alerts,
+            key=lambda i: (i.current_stock, -(i.min_stock - i.current_stock), i.product_name),
+        )
+        shown = ordered if top_n is None else ordered[: max(top_n, 0)]
+        hidden = ordered[len(shown):]
+        header = "📉 Alerta de Estoque Baixo (Reposição Necessária):"
+        if top_n is not None and hidden:
+            header = f"📉 Estoque — Top {len(shown)} risco de ruptura:"
+            trimmed = True
         lines.append("")
-        lines.append("📉 Alerta de Estoque Baixo (Reposição Necessária):")
-        for item in report.low_stock_alerts:
+        lines.append(header)
+        for item in shown:
             lines.append(format_low_stock_item(item))
+        _append_trim_note(lines, len(hidden))
 
     if report.fiado_alerts:
+        ordered = sorted(
+            report.fiado_alerts,
+            key=lambda i: (i.total_overdue_amount, i.customer_name),
+            reverse=True,
+        )
+        shown = ordered if top_n is None else ordered[: max(top_n, 0)]
+        hidden = ordered[len(shown):]
+        header = "⚠️ Cobrança de Fiado (+30 dias):"
+        if top_n is not None and hidden:
+            header = f"⚠️ Fiado — Top {len(shown)} maiores valores em aberto:"
+            trimmed = True
         lines.append("")
-        lines.append("⚠️ Cobrança de Fiado (+30 dias):")
-        for item in report.fiado_alerts:
+        lines.append(header)
+        for item in shown:
             lines.append(format_fiado_item(item, fallback_pix_key=report.pix_key))
+        hidden_amount = sum((i.total_overdue_amount for i in hidden), Decimal("0"))
+        _append_trim_note(
+            lines,
+            len(hidden),
+            total_label=(
+                f"{format_brl(hidden_amount)} ainda em aberto"
+                if hidden_amount > 0
+                else None
+            ),
+        )
         lines.append("")
         lines.append(
             "📲 *Abaixo estão as mensagens individuais prontas para você encaminhar para cada cliente:*"
+        )
+
+    if trimmed:
+        lines.append("")
+        lines.append(
+            "📋 Resumo enxuto para focar no que mais pesa no caixa. "
+            "Peça *resumo completo* aqui no chat para ver todos os itens."
         )
 
     return "\n".join(lines)

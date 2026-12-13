@@ -89,6 +89,12 @@ class AppConfig:
     webhook_url: str = ""
     webhook_timeout_seconds: int = 15
 
+    # Anti-Alarm-Fatigue: Top N itens de maior impacto por bloco no resumo diário (None/0 = lista completa)
+    digest_top_n: int = 5
+
+    # Instrumentação de COGS (G2): custo unitário estimado por mensagem de WhatsApp
+    whatsapp_message_cost_brl: Decimal = Decimal("0.00")
+
     @classmethod
     def from_env(cls, env_file: str | Path | None = None) -> AppConfig:
         """Carrega configurações a partir de variáveis de ambiente e arquivo .env opcional."""
@@ -144,6 +150,10 @@ class AppConfig:
             callmebot_api_key=os.getenv("CALLMEBOT_API_KEY", "").strip(),
             webhook_url=os.getenv("WEBHOOK_URL", "").strip(),
             webhook_timeout_seconds=int(os.getenv("WEBHOOK_TIMEOUT_SECONDS", "15")),
+            digest_top_n=int(os.getenv("DIGEST_TOP_N", "5")),
+            whatsapp_message_cost_brl=Decimal(
+                os.getenv("WHATSAPP_MESSAGE_COST_BRL", "0.00")
+            ),
         )
 
 

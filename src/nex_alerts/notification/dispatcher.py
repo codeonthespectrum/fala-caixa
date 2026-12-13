@@ -16,6 +16,7 @@ from decimal import Decimal
 import json
 from pathlib import Path
 import re
+import time
 from typing import Any, Callable
 import urllib.error
 import urllib.parse
@@ -38,6 +39,26 @@ def _json_default_serializer(obj: Any) -> Any:
     raise TypeError(f"Tipo não serializável: {type(obj)}")
 
 
+_LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
+_NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def _default_url_opener(req: urllib.request.Request, timeout: float | None = None) -> Any:
+    """Abre a URL ignorando proxies do SO para hosts locais.
+
+    Causa raiz do `Errno 61 Connection refused` no disparo das 08h00: com um proxy
+    HTTP quebrado configurado no macOS, o urllib enviava a chamada do bridge Hermes
+    local (127.0.0.1:3001) para o proxy em vez de ir direto ao bridge. Hosts
+    loopback SEMPRE falam direto, sem proxy.
+    """
+    host = urllib.parse.urlparse(req.full_url).hostname or ""
+    if host in _LOOPBACK_HOSTS:
+        return _NO_PROXY_OPENER.open(req, timeout=timeout) if timeout else _NO_PROXY_OPENER.open(req)
+    if timeout:
+        return urllib.request.urlopen(req, timeout=timeout)
+    return urllib.request.urlopen(req)
+
+
 def normalize_phone_number(phone: str) -> str:
     """Mantém apenas dígitos no telefone (ex: '+55 (84) 99999-9999' -> '5584999999999').
 
@@ -57,6 +78,7 @@ class DispatchResult:
     webhook_sent: bool = False
     webhook_status_code: int | None = None
     webhook_error: str | None = None
+    messages_sent: int = 0
 
 
 class NotificationDispatcher:
@@ -78,7 +100,7 @@ class NotificationDispatcher:
             config.webhook_timeout_seconds if config else webhook_timeout_seconds
         )
         self.print_to_stdout = print_to_stdout
-        self.opener = opener or urllib.request.urlopen
+        self.opener = opener or _default_url_opener
         self._greenapi_chat_id_cache: dict[str, str] = {}
         self._greenapi_state_checked: bool = False
 
@@ -360,9 +382,31 @@ class NotificationDispatcher:
             return self._send_via_callmebot(phone, text)
         raise ValueError(f"Provedor WhatsApp desconhecido: '{provider}'")
 
+    def _send_text_with_retry(
+        self, provider: str, phone: str, text: str, max_attempts: int = 3
+    ) -> int:
+        """Envia texto com retry automático apenas para falhas transitórias de conexão.
+
+        Erros de conexão (ex.: bridge Hermes fora do ar, `Errno 61`) disparam novas
+        tentativas com backoff curto; erros HTTP (4xx/5xx) não são retentados.
+        """
+        last_exc: Exception | None = None
+        for attempt in range(1, max_attempts + 1):
+            try:
+                return self._send_single_text(provider, phone, text)
+            except urllib.error.HTTPError:
+                raise
+            except (urllib.error.URLError, ConnectionError, TimeoutError, OSError) as exc:
+                last_exc = exc
+                if attempt < max_attempts:
+                    time.sleep(min(2 * attempt, 5))
+        assert last_exc is not None
+        raise last_exc
+
     def dispatch(self, report: DailyDigestReport) -> DispatchResult:
-        """Formata o relatório, salva em disco, exibe no terminal e envia o resumo + mensagens individuais de fiado."""
-        message_text = format_daily_digest(report)
+        """Formata o relatório (Top-N anti-Alarm-Fatigue), salva em disco, exibe no terminal e envia o resumo + mensagens individuais de fiado."""
+        top_n = self.config.digest_top_n if self.config else 5
+        message_text = format_daily_digest(report, top_n=top_n)
         individual_fiado_messages = [
             format_individual_fiado_message(
                 item=f_item,
@@ -419,18 +463,22 @@ class NotificationDispatcher:
         webhook_sent = False
         webhook_status_code: int | None = None
         webhook_error: str | None = None
+        messages_sent = 0
 
         try:
             if provider == "webhook":
                 webhook_status_code = self._send_via_webhook(json_bytes)
+                messages_sent = 1
             else:
-                # 1. Dispara a mensagem principal (Resumo de Margem + Estoque Baixo + Resumo de Fiado)
-                webhook_status_code = self._send_single_text(
+                # 1. Dispara a mensagem principal (Resumo Top-N de Margem + Estoque Baixo + Fiado)
+                webhook_status_code = self._send_text_with_retry(
                     provider, phone, message_text
                 )
+                messages_sent = 1
                 # 2. Dispara 1 mensagem separada para cada cliente de fiado (pronta para encaminhar)
                 for f_msg in individual_fiado_messages:
-                    self._send_single_text(provider, phone, f_msg)
+                    self._send_text_with_retry(provider, phone, f_msg)
+                    messages_sent += 1
 
             webhook_sent = (
                 webhook_status_code is not None and 200 <= webhook_status_code < 300
@@ -448,4 +496,5 @@ class NotificationDispatcher:
             webhook_sent=webhook_sent,
             webhook_status_code=webhook_status_code,
             webhook_error=webhook_error,
+            messages_sent=messages_sent if webhook_sent else 0,
         )

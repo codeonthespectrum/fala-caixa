@@ -30,7 +30,10 @@ if str(_SRC_DIR) not in sys.path:
     sys.path.insert(0, str(_SRC_DIR))
 
 from nex_alerts.config import AppConfig, _load_env_file, load_multi_store_configs
-from nex_alerts.db.store_repository import StoreRepository
+from nex_alerts.db.store_repository import (
+    FAIR_USE_MONTHLY_QUERY_LIMIT,
+    StoreRepository,
+)
 from nex_alerts.db.store_resolver import StoreResolver
 from nex_alerts.domain.models import FiadoAlertItem, FiadoTier
 from nex_alerts.engine.fiado_analyzer import analyze_fiado_debts
@@ -256,6 +259,28 @@ class SubscriptionInactiveError(RuntimeError):
         )
 
 
+def _record_fair_use_query(repo: StoreRepository, store: Any) -> None:
+    """Instrumentação G2/Fair Use: registra a consulta de chat da loja no mês.
+
+    Nunca quebra o atendimento (best-effort); ao cruzar o limite de 300 consultas/mês,
+    grava um evento `fair_use_alert` para o painel do CEO sinalizar a loja.
+    """
+    try:
+        repo.add_usage_log(store.id, "chat_query", detail="Consulta via chat WhatsApp")
+        count = repo.count_chat_queries_this_month(store.id)
+        if count == FAIR_USE_MONTHLY_QUERY_LIMIT + 1:
+            repo.add_usage_log(
+                store.id,
+                "fair_use_alert",
+                detail=(
+                    f"Loja excedeu o Fair Use de {FAIR_USE_MONTHLY_QUERY_LIMIT} "
+                    "consultas/mês."
+                ),
+            )
+    except Exception:
+        pass
+
+
 def _resolve_store_config(store_hint: str = "") -> AppConfig:
     """Carrega as configurações do Fala, Caixa! priorizando o banco SQLite Multi-Loja."""
     from dataclasses import replace
@@ -282,6 +307,7 @@ def _resolve_store_config(store_hint: str = "") -> AppConfig:
         resolver = StoreResolver(repo, admin_phones=admin_phones)
         caller_phones = _detect_caller_phone_candidates()
         store = resolver.autorizar(caller_phones, hint_loja=store_hint)
+        _record_fair_use_query(repo, store)
         return repo.to_app_config(store, base_config=base_cfg)
 
     stores_file = _REPO_ROOT / "stores.json"
