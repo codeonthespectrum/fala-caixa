@@ -579,6 +579,7 @@ class StoreRepository:
             output_dir=base.output_dir,
             whatsapp_provider=base.whatsapp_provider,
             hermes_bridge_url=base.hermes_bridge_url,
+            hermes_bridge_token=base.hermes_bridge_token,
             evolution_api_url=base.evolution_api_url,
             evolution_api_instance=base.evolution_api_instance,
             evolution_api_key=base.evolution_api_key,

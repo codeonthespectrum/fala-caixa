@@ -63,6 +63,8 @@ class AppConfig:
 
     # 0. Hermes Agent Local WhatsApp Bridge (Perfil isolado falacaixa na porta 3001)
     hermes_bridge_url: str = "http://127.0.0.1:3001"
+    # Bearer exigido pelo bridge_auth.js do perfil falacaixa (vazio = bridge sem auth)
+    hermes_bridge_token: str = ""
 
     # 1. Evolution API
     evolution_api_url: str = ""
@@ -135,6 +137,7 @@ class AppConfig:
             hermes_bridge_url=os.getenv(
                 "HERMES_BRIDGE_URL", "http://127.0.0.1:3001"
             ).strip().rstrip("/"),
+            hermes_bridge_token=os.getenv("HERMES_WHATSAPP_BRIDGE_TOKEN", "").strip(),
             evolution_api_url=os.getenv("EVOLUTION_API_URL", "").strip().rstrip("/"),
             evolution_api_instance=os.getenv("EVOLUTION_API_INSTANCE", "").strip(),
             evolution_api_key=os.getenv("EVOLUTION_API_KEY", "").strip(),

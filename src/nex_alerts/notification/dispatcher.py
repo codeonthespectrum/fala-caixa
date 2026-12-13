@@ -168,14 +168,17 @@ class NotificationDispatcher:
         url = f"{base}/send"
         parsed_host = urllib.parse.urlparse(base).netloc or "127.0.0.1:3001"
         body = json.dumps({"chatId": chat_id, "message": message_text}).encode("utf-8")
+        headers = {
+            "Content-Type": "application/json; charset=utf-8",
+            "Host": parsed_host,
+            "User-Agent": "Mozilla/5.0 (FalaCaixa/1.0-Hermes)",
+        }
+        if self.config.hermes_bridge_token:
+            headers["Authorization"] = f"Bearer {self.config.hermes_bridge_token}"
         req = urllib.request.Request(
             url=url,
             data=body,
-            headers={
-                "Content-Type": "application/json; charset=utf-8",
-                "Host": parsed_host,
-                "User-Agent": "Mozilla/5.0 (FalaCaixa/1.0-Hermes)",
-            },
+            headers=headers,
             method="POST",
         )
         with self.opener(req, timeout=max(30, self.webhook_timeout_seconds)) as resp:

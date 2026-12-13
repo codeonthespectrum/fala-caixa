@@ -173,6 +173,57 @@ class TestDispatcherRetryAndCounting(unittest.TestCase):
             # Mesmo com falha, o arquivo local continua salvo (rastro auditável)
             self.assertTrue(res.saved_file_path.exists())
 
+    def test_hermes_bearer_token_header_when_configured(self) -> None:
+        """Bridge do perfil falacaixa exige Authorization: Bearer (bridge_auth.js)."""
+        captured: list = []
+        ok_resp = MagicMock()
+        ok_resp.status = 200
+        ok_resp.__enter__ = lambda s: s
+        ok_resp.__exit__ = lambda *a: False
+
+        def capturing_opener(req, timeout=None):
+            captured.append(req)
+            return ok_resp
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg = AppConfig(
+                store_name="Conveniencia Central",
+                whatsapp_phone="5584999998888",
+                whatsapp_provider="hermes",
+                hermes_bridge_url="http://127.0.0.1:3001",
+                hermes_bridge_token="tok-secreto",
+                output_dir=Path(td),
+            )
+            dispatcher = NotificationDispatcher(
+                config=cfg, print_to_stdout=False, opener=capturing_opener
+            )
+            res = dispatcher.dispatch(_big_report())
+
+        self.assertTrue(res.webhook_sent)
+        self.assertTrue(captured)
+        for req in captured:
+            self.assertEqual(req.headers.get("Authorization"), "Bearer tok-secreto")
+
+    def test_hermes_sem_token_nao_envia_authorization(self) -> None:
+        captured: list = []
+        ok_resp = MagicMock()
+        ok_resp.status = 200
+        ok_resp.__enter__ = lambda s: s
+        ok_resp.__exit__ = lambda *a: False
+
+        def capturing_opener(req, timeout=None):
+            captured.append(req)
+            return ok_resp
+
+        with tempfile.TemporaryDirectory() as td:
+            dispatcher = self._make_dispatcher(capturing_opener, Path(td))
+            res = dispatcher.dispatch(_big_report())
+
+        self.assertTrue(res.webhook_sent)
+        self.assertTrue(captured)
+        for req in captured:
+            self.assertNotIn("Authorization", req.headers)
+
 
 class _FakeBridgeHandler(http.server.BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802
